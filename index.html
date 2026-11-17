@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title> Physics Sandbox</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+    body {
+      background: #090d16;
+      color: #e2e8f0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      overflow: hidden;
+    }
+    .toolbar {
+      display: flex;
+      gap: 10px;
+      margin-bottom: 12px;
+      background: #131b2e;
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1px solid #1e293b;
+      align-items: center;
+    }
+    button {
+      background: #1e293b;
+      color: #cbd5e1;
+      border: 1px solid #334155;
+      padding: 6px 12px;
+      border-radius: 5px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 500;
+      transition: all 0.15s;
+    }
+    button:hover { background: #334155; color: #fff; }
+    button.active { background: #0284c7; border-color: #38bdf8; color: #fff; }
+    .hint { font-size: 12px; color: #64748b; margin-left: 8px; }
+    canvas {
+      background: #0f172a;
+      border: 1px solid #1e293b;
+      border-radius: 8px;
+      box-shadow: 0 20px 40px rgba(0, 0, 0, 0.6);
+      cursor: crosshair;
+    }
+  </style>
+</head>
+<body>
+
+  <div class="toolbar">
+    <button class="mode-btn active" data-mode="grab">Grab / Tear</button>
+    <button class="mode-btn" data-mode="box">Spawn Rigid Box</button>
+    <button class="mode-btn" data-mode="ball">Spawn Ball</button>
+    <button class="mode-btn" data-mode="rope">Spawn Rope</button>
+    <button id="reset-btn">Reset Scene</button>
+    <span class="hint">1. Click a tool above • 2. Click/drag on the canvas</span>
+  </div>
+
+  <canvas id="canvas" width="960" height="600"></canvas>
+
+  <script>
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+
+    const CONFIG = {
+      gravity: 0.45,
+      friction: 0.992,
+      bounce: 0.75,
+      iterations: 8,
+      tearDistance: 75,
+      substeps: 2
+    };
+
+    let points = [];
+    let sticks = [];
+    let currentMode = 'grab';
+
+    class Point {
+      constructor(x, y, { pinned = false, radius = 4, mass = 1, collide = false, color = '#38bdf8' } = {}) {
+        this.x = x;
+        this.y = y;
+        this.oldX = x;
+        this.oldY = y;
+        this.pinned = pinned;
+        this.radius = radius;
+        this.mass = pinned ? Infinity : mass;
+        this.invMass = pinned ? 0 : 1 / mass;
+        this.collide = collide;
+        this.color = color;
+      }
+
+      update(dt) {
+        if (this.pinned) return;
+        const vx = (this.x - this.oldX) * CONFIG.friction;
+        const vy = (this.y - this.oldY) * CONFIG.friction;
+        this.oldX = this.x;
+        this.oldY = this.y;
+        this.x += vx;
+        this.y += vy + CONFIG.gravity * dt;
+      }
+
+      constrainBounds() {
+        if (this.pinned) return;
+        const vx = (this.x - this.oldX) * CONFIG.friction;
+        const vy = (this.y - this.oldY) * CONFIG.friction;
+        const r = this.radius;
+
+        if (this.x > canvas.width - r) {
+          this.x = canvas.width - r;
+          this.oldX = this.x + vx * CONFIG.bounce;
+        } else if (this.x < r) {
+          this.x = r;
+          this.oldX = this.x + vx * CONFIG.bounce;
+        }
+
+        if (this.y > canvas.height - r) {
+          this.y = canvas.height - r;
+          this.oldY = this.y + vy * CONFIG.bounce;
+        } else if (this.y < r) {
+          this.y = r;
+          this.oldY = this.y + vy * CONFIG.bounce;
+        }
+      }
+    }
+
+    class Stick {
+      constructor(p0, p1, { length = null, stiffness = 1, tearable = true, hidden = false, color = '#38bdf8' } = {}) {
+        this.p0 = p0;
+        this.p1 = p1;
+        this.length = length ?? Math.hypot(p1.x - p0.x, p1.y - p0.y);
+        this.stiffness = stiffness;
+        this.tearable = tearable;
+        this.hidden = hidden;
+        this.color = color;
+        this.active = true;
+      }
+
+      update() {
+        if (!this.active) return;
+        const dx = this.p1.x - this.p0.x;
+        const dy = this.p1.y - this.p0.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist === 0) return;
+
+        if (this.tearable && dist > CONFIG.tearDistance) {
+          this.active = false;
+          return;
+        }
+
+        const totalInvMass = this.p0.invMass + this.p1.invMass;
+        if (totalInvMass === 0) return;
+
+        const diff = ((this.length - dist) / dist) * this.stiffness;
+        const offsetX = dx * diff;
+        const offsetY = dy * diff;
+
+        if (!this.p0.pinned) {
+          const ratio0 = this.p0.invMass / totalInvMass;
+          this.p0.x -= offsetX * ratio0;
+          this.p0.y -= offsetY * ratio0;
+        }
+        if (!this.p1.pinned) {
+          const ratio1 = this.p1.invMass / totalInvMass;
+          this.p1.x += offsetX * ratio1;
+          this.p1.y += offsetY * ratio1;
+        }
+      }
+    }
+
+    function createCloth(startX, startY, cols, rows, spacing) {
+      const startIndex = points.length;
+      for (let y = 0; y < rows; y++) {
+        for (let x = 0; x < cols; x++) {
+          const pinned = y === 0 && (x % 4 === 0 || x === cols - 1);
+          const p = new Point(startX + x * spacing, startY + y * spacing, {
+            pinned, radius: 3, mass: 0.8, collide: false,
+            color: pinned ? '#f43f5e' : '#38bdf8'
+          });
+          points.push(p);
+          if (x > 0) sticks.push(new Stick(points[points.length - 2], p, { tearable: true, color: '#0284c7' }));
+          if (y > 0) sticks.push(new Stick(points[startIndex + (y - 1) * cols + x], p, { tearable: true, color: '#0284c7' }));
+        }
+      }
+    }
+
+    function createRigidBox(x, y, size = 50) {
+      const half = size / 2;
+      const opts = { radius: 6, mass: 2, collide: true, color: '#a855f7' };
+      const p0 = new Point(x - half, y - half, opts);
+      const p1 = new Point(x + half, y - half, opts);
+      const p2 = new Point(x + half, y + half, opts);
+      const p3 = new Point(x - half, y + half, opts);
+      points.push(p0, p1, p2, p3);
+
+      const edgeOpts = { tearable: false, stiffness: 1, color: '#c084fc' };
+      const braceOpts = { tearable: false, stiffness: 1, hidden: true };
+      sticks.push(
+        new Stick(p0, p1, edgeOpts), new Stick(p1, p2, edgeOpts),
+        new Stick(p2, p3, edgeOpts), new Stick(p3, p0, edgeOpts),
+        new Stick(p0, p2, braceOpts), new Stick(p1, p3, braceOpts)
+      );
+    }
+
+    function createBall(x, y, radius = 18) {
+      points.push(new Point(x, y, { radius, mass: radius * 0.25, collide: true, color: '#10b981' }));
+    }
+
+    function createRope(x, y, segments = 12, spacing = 18) {
+      let prev = null;
+      for (let i = 0; i < segments; i++) {
+        const isLast = i === segments - 1;
+        const p = new Point(x, y + i * spacing, {
+          pinned: i === 0, radius: isLast ? 14 : 4,
+          mass: isLast ? 4 : 1, collide: isLast,
+          color: isLast ? '#f59e0b' : '#94a3b8'
+        });
+        points.push(p);
+        if (prev) sticks.push(new Stick(prev, p, { tearable: true, color: '#cbd5e1' }));
+        prev = p;
+      }
+    }
+
+    function initScene() {
+      points = [];
+      sticks = [];
+      createCloth(180, 40, 26, 14, 22);
+      createRigidBox(300, 450, 55);
+      createRigidBox(365, 450, 55);
+      createRigidBox(332, 385, 55);
+      createBall(650, 420, 22);
+    }
+
+    function resolveCollisions() {
+      for (let i = 0; i < points.length; i++) {
+        const p1 = points[i];
+        if (!p1.collide) continue;
+        for (let j = i + 1; j < points.length; j++) {
+          const p2 = points[j];
+          if (!p2.collide) continue;
+          const dx = p2.x - p1.x;
+          const dy = p2.y - p1.y;
+          const dist = Math.hypot(dx, dy);
+          const minDist = p1.radius + p2.radius;
+          if (dist > 0 && dist < minDist) {
+            const totalInvMass = p1.invMass + p2.invMass;
+            if (totalInvMass === 0) continue;
+            const overlap = (minDist - dist) / dist;
+            const moveX = dx * overlap;
+            const moveY = dy * overlap;
+            if (!p1.pinned) { p1.x -= moveX * (p1.invMass / totalInvMass); p1.y -= moveY * (p1.invMass / totalInvMass); }
+            if (!p2.pinned) { p2.x += moveX * (p2.invMass / totalInvMass); p2.y += moveY * (p2.invMass / totalInvMass); }
+          }
+        }
+      }
+    }
+
+    const mouse = { x: 0, y: 0, down: false, button: 0, grabbed: null };
+
+    document.querySelectorAll('.mode-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.mode-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        currentMode = btn.dataset.mode;
+      });
+    });
+
+    document.getElementById('reset-btn').addEventListener('click', initScene);
+
+    canvas.addEventListener('mousedown', (e) => {
+      const rect = canvas.getBoundingClientRect();
+      mouse.x = e.clientX - rect.left;
+      mouse.y = e.clientY - rect.top;
+      mouse.down = true;
+      mouse.button = e.button;
+
+      if (e.button === 0) {
+        if (currentMode === 'grab') {
+          let closest = null, minDist = 35;
+          for (const p of points) {
+            const d = Math.hypot(p.x - mouse.x, p.y - mouse.y);
+            if (d < minDist) { minDist = d; closest = p; }
+          }
+          mouse.grabbed = closest;
+        } else if (currentMode === 'box') {
+          createRigidBox(mouse.x, mouse.y, 48);
+        } else if (currentMode === 'ball') {
+          createBall(mouse.x, mouse.y, 16 + Math.random() * 10);
+        } else if (currentMode === 'rope') {
+          createRope(mouse.x, mouse.y, 10, 18);
+        }
+      }
+    });
+
+    canvas.addEventListener('mousemove', (e) => {
+      const rect = canvas.getBoundingClientRect();
+      mouse.x = e.clientX - rect.left;
+      mouse.y = e.clientY - rect.top;
+
+      if (mouse.down && (mouse.button === 2 || e.shiftKey)) {
+        for (const s of sticks) {
+          if (!s.active || !s.tearable) continue;
+          const midX = (s.p0.x + s.p1.x) / 2;
+          const midY = (s.p0.y + s.p1.y) / 2;
+          if (Math.hypot(midX - mouse.x, midY - mouse.y) < 16) s.active = false;
+        }
+      }
+    });
+
+    window.addEventListener('mouseup', () => { mouse.down = false; mouse.grabbed = null; });
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    function stepPhysics() {
+      const dt = 1 / CONFIG.substeps;
+      for (let step = 0; step < CONFIG.substeps; step++) {
+        if (mouse.grabbed && !mouse.grabbed.pinned) {
+          mouse.grabbed.x = mouse.x;
+          mouse.grabbed.y = mouse.y;
+        }
+        for (const p of points) p.update(dt);
+        for (let i = 0; i < CONFIG.iterations; i++) {
+          for (const s of sticks) s.update();
+          resolveCollisions();
+          for (const p of points) p.constrainBounds();
+        }
+      }
+    }
+
+    function render() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.lineWidth = 2;
+      for (const s of sticks) {
+        if (!s.active || s.hidden) continue;
+        ctx.strokeStyle = s.color;
+        ctx.beginPath();
+        ctx.moveTo(s.p0.x, s.p0.y);
+        ctx.lineTo(s.p1.x, s.p1.y);
+        ctx.stroke();
+      }
+      for (const p of points) {
+        if (!p.pinned && !p.collide) continue;
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      if (mouse.grabbed) {
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(mouse.grabbed.x, mouse.grabbed.y, mouse.grabbed.radius + 5, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+
+    function loop() {
+      stepPhysics();
+      render();
+      requestAnimationFrame(loop);
+    }
+
+    initScene();
+    loop();
+  </script>
+</body>
+</html>
